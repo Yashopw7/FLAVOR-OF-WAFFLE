@@ -2,26 +2,35 @@ import { useCallback, useEffect, useState } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { BrandStoryAndVisit } from './components/BrandStoryAndVisit';
 import { CartDrawer } from './components/CartDrawer';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { FlavourHero } from './components/FlavourHero';
 import { MenuShowcase } from './components/MenuShowcase';
 import { Navbar } from './components/Navbar';
+import { OrderTrackingPage } from './components/OrderTrackingPage';
 import { ProductModal } from './components/ProductModal';
 import {
   INITIAL_ADDONS,
   INITIAL_PRODUCTS,
   INITIAL_SHOP_SETTINGS,
 } from './data/initialMenu';
+import { testFirestoreConnection } from './lib/firebase';
 import type {
   AddOn,
   CartItem,
   Product,
   PublicBootstrapPayload,
   SelectedAddOn,
+  ServerIntegrationStatus,
   ShopSettings,
 } from './types/shop';
 import { buildCartItemKey, calculateCartTotals } from './utils/pricing';
 
 const CART_STORAGE_KEY = 'fow_cart_v1';
+
+type AppRoute =
+  | { view: 'store' }
+  | { view: 'admin' }
+  | { view: 'track'; orderId: string; trackingToken: string };
 
 function readInitialCart(): CartItem[] {
   if (typeof window === 'undefined') return [];
@@ -46,16 +55,32 @@ function readInitialCart(): CartItem[] {
   }
 }
 
-function getInitialRoute(): 'store' | 'admin' {
-  if (typeof window === 'undefined') return 'store';
-  return window.location.pathname.startsWith('/admin') ? 'admin' : 'store';
+function parseRouteFromLocation(): AppRoute {
+  if (typeof window === 'undefined') return { view: 'store' };
+  const pathname = window.location.pathname;
+  if (pathname.startsWith('/admin')) {
+    return { view: 'admin' };
+  }
+  const trackMatch = /^\/track\/([^/]+)/.exec(pathname);
+  if (trackMatch) {
+    const params = new URLSearchParams(window.location.search);
+    return {
+      view: 'track',
+      orderId: decodeURIComponent(trackMatch[1]),
+      trackingToken: params.get('token') || '',
+    };
+  }
+  return { view: 'store' };
 }
 
-export default function App() {
-  const [route, setRoute] = useState<'store' | 'admin'>(getInitialRoute);
+function FlavorOfWaffleApp() {
+  const [route, setRoute] = useState<AppRoute>(parseRouteFromLocation);
   const [products, setProducts] = useState<Product[]>(INITIAL_PRODUCTS);
   const [addOns, setAddOns] = useState<AddOn[]>(INITIAL_ADDONS);
   const [settings, setSettings] = useState<ShopSettings>(INITIAL_SHOP_SETTINGS);
+  const [integrationStatus, setIntegrationStatus] = useState<ServerIntegrationStatus | undefined>(
+    undefined
+  );
 
   const [cart, setCart] = useState<CartItem[]>(readInitialCart);
   const [cartOpen, setCartOpen] = useState(false);
@@ -76,6 +101,9 @@ export default function App() {
       if (data.settings) {
         setSettings(data.settings);
       }
+      if (data.integrationStatus) {
+        setIntegrationStatus(data.integrationStatus);
+      }
     } catch {
       // Keep deterministic seeded menu if offline
     }
@@ -83,12 +111,13 @@ export default function App() {
 
   useEffect(() => {
     fetchCatalog();
+    testFirestoreConnection().catch(() => {});
   }, [fetchCatalog]);
 
-  // Sync SPA popstate for /admin <-> /
+  // Sync SPA popstate for / <-> /admin <-> /track/:orderId
   useEffect(() => {
     const onPopState = () => {
-      setRoute(window.location.pathname.startsWith('/admin') ? 'admin' : 'store');
+      setRoute(parseRouteFromLocation());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -103,12 +132,26 @@ export default function App() {
     }
   }, [cart]);
 
-  const navigateTo = (target: 'store' | 'admin') => {
-    const path = target === 'admin' ? '/admin' : '/';
-    if (window.location.pathname !== path) {
-      window.history.pushState({}, '', path);
+  const navigateToStore = () => {
+    if (window.location.pathname !== '/' || window.location.search !== '') {
+      window.history.pushState({}, '', '/');
     }
-    setRoute(target);
+    setRoute({ view: 'store' });
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
+  const navigateToAdmin = () => {
+    if (window.location.pathname !== '/admin') {
+      window.history.pushState({}, '', '/admin');
+    }
+    setRoute({ view: 'admin' });
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
+  const navigateToTrackOrder = (orderId: string, trackingToken: string) => {
+    const url = `/track/${encodeURIComponent(orderId)}?token=${encodeURIComponent(trackingToken)}`;
+    window.history.pushState({}, '', url);
+    setRoute({ view: 'track', orderId, trackingToken });
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
@@ -181,11 +224,21 @@ export default function App() {
 
   const { itemCount } = calculateCartTotals(cart);
 
-  if (route === 'admin') {
+  if (route.view === 'admin') {
     return (
       <AdminDashboard
-        onBackToStore={() => navigateTo('store')}
+        onBackToStore={navigateToStore}
         onCatalogMutated={fetchCatalog}
+      />
+    );
+  }
+
+  if (route.view === 'track') {
+    return (
+      <OrderTrackingPage
+        orderId={route.orderId}
+        trackingToken={route.trackingToken}
+        onBackToStore={navigateToStore}
       />
     );
   }
@@ -196,7 +249,7 @@ export default function App() {
         settings={settings}
         cartCount={itemCount}
         onOpenCart={() => setCartOpen(true)}
-        onNavigateHome={() => navigateTo('store')}
+        onNavigateHome={navigateToStore}
       />
 
       <main>
@@ -214,7 +267,7 @@ export default function App() {
 
         <BrandStoryAndVisit
           settings={settings}
-          onOpenAdmin={() => navigateTo('admin')}
+          onOpenAdmin={navigateToAdmin}
         />
       </main>
 
@@ -229,10 +282,12 @@ export default function App() {
         open={cartOpen}
         items={cart}
         settings={settings}
+        integrationStatus={integrationStatus}
         onClose={() => setCartOpen(false)}
         onUpdateQty={handleUpdateQty}
         onRemoveItem={handleRemoveItem}
         onClearCart={handleClearCart}
+        onTrackOrder={navigateToTrackOrder}
       />
 
       {/* Quiet Add-to-Bag Feedback Toast */}
@@ -256,5 +311,13 @@ export default function App() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <FlavorOfWaffleApp />
+    </ErrorBoundary>
   );
 }

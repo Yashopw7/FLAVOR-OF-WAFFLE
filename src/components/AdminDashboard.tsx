@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
   Check,
   CheckCircle2,
+  Cloud,
   Database,
   LogOut,
   Plus,
@@ -11,17 +13,31 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import {
+  FIREBASE_PROJECT_ID,
+  FIRESTORE_DATABASE_ID,
+  signInWithGoogleAdmin,
+  signOutFirebaseAdmin,
+  subscribeToFirebaseAuth,
+  syncAdminStateToFirestore,
+  syncSingleOrderToFirestore,
+} from '../lib/firebase';
 import { SUPABASE_SCHEMA_SQL } from '../lib/supabase';
 import type {
   AddOn,
+  CustomerRecord,
+  NotificationLogEntry,
   Order,
-  OrderStatus,
-  PaymentStatus,
+  PaymentRecord,
   Product,
   ProductCategory,
+  ServerIntegrationStatus,
   ShopSettings,
+  UpiProvider,
+  WhatsAppTemplateKey,
 } from '../types/shop';
 import { formatINR } from '../utils/pricing';
+import { AdminLiveQueuePanel } from './AdminLiveQueuePanel';
 import { WaffleImage } from './WaffleImage';
 
 interface AdminDashboardProps {
@@ -29,24 +45,23 @@ interface AdminDashboardProps {
   onCatalogMutated: () => void;
 }
 
-type AdminTab = 'products' | 'addons' | 'orders' | 'settings';
+type AdminTab = 'orders' | 'products' | 'addons' | 'settings';
 
 interface AuthStatus {
   configuredViaEnv: boolean;
   claimedInStore: boolean;
   needsSetup: boolean;
   supabaseConfigured: boolean;
+  firebaseConfigured: boolean;
   authenticated: boolean;
 }
 
 const CATEGORIES: ProductCategory[] = ['Popsicle', 'Waffle', 'Stick Waffle'];
-const ORDER_STATUSES: OrderStatus[] = [
-  'Awaiting Payment',
-  'Payment Verified',
-  'Preparing',
-  'Ready',
-  'Completed',
-  'Cancelled',
+const UPI_PROVIDERS: { value: UpiProvider; label: string }[] = [
+  { value: 'manual', label: 'Manual UPI QR & Admin Verification' },
+  { value: 'razorpay', label: 'Razorpay UPI (Webhook Verified)' },
+  { value: 'cashfree', label: 'Cashfree UPI (Webhook Verified)' },
+  { value: 'phonepe', label: 'PhonePe UPI (Webhook Verified)' },
 ];
 
 export function AdminDashboard({
@@ -61,11 +76,19 @@ export function AdminDashboard({
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
 
-  const [activeTab, setActiveTab] = useState<AdminTab>('products');
+  // Firebase Auth state for real-time Cloud Firestore sync
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [syncingFirestore, setSyncingFirestore] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<AdminTab>('orders');
   const [products, setProducts] = useState<Product[]>([]);
   const [addOns, setAddOns] = useState<AddOn[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [paymentRecords, setPaymentRecords] = useState<PaymentRecord[]>([]);
+  const [customers, setCustomers] = useState<CustomerRecord[]>([]);
+  const [activeQueueCount, setActiveQueueCount] = useState(0);
   const [settings, setSettings] = useState<ShopSettings | null>(null);
+  const [integrationStatus, setIntegrationStatus] = useState<ServerIntegrationStatus | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -83,6 +106,11 @@ export function AdminDashboard({
     'Stick Waffle',
   ]);
   const [showSchemaSql, setShowSchemaSql] = useState(false);
+
+  useEffect(() => {
+    const unsub = subscribeToFirebaseAuth((u) => setFirebaseUser(u));
+    return () => unsub();
+  }, []);
 
   const authHeaders = useCallback(
     () => ({
@@ -111,25 +139,26 @@ export function AdminDashboard({
     }
   }, []);
 
-  const loadDashboard = useCallback(
-    async (activeToken: string) => {
-      const res = await fetch('/api/admin/dashboard', {
-        headers: { Authorization: `Bearer ${activeToken}` },
-      });
-      if (res.status === 401) {
-        setToken(null);
-        return;
-      }
-      if (!res.ok) throw new Error('Could not load dashboard data.');
-      const data = await res.json();
-      setProducts(data.products);
-      setAddOns(data.addOns);
-      setOrders(data.orders);
-      setSettings(data.settings);
-      setAuthStatus({ ...data.authStatus, authenticated: true });
-    },
-    []
-  );
+  const loadDashboard = useCallback(async (activeToken: string) => {
+    const res = await fetch('/api/admin/dashboard', {
+      headers: { Authorization: `Bearer ${activeToken}` },
+    });
+    if (res.status === 401) {
+      setToken(null);
+      return;
+    }
+    if (!res.ok) throw new Error('Could not load dashboard data.');
+    const data = await res.json();
+    setProducts(data.products);
+    setAddOns(data.addOns);
+    setOrders(data.orders);
+    setPaymentRecords(data.paymentRecords || []);
+    setCustomers(data.customers || []);
+    setActiveQueueCount(data.activeQueueCount || 0);
+    setSettings(data.settings);
+    setIntegrationStatus(data.integrationStatus || null);
+    setAuthStatus({ ...data.authStatus, authenticated: true });
+  }, []);
 
   useEffect(() => {
     fetchAuthStatus();
@@ -140,6 +169,15 @@ export function AdminDashboard({
       loadDashboard(token).catch((err) => setErrorMsg(err.message));
     }
   }, [token, loadDashboard]);
+
+  // Periodically refresh orders while on the Live Queue tab
+  useEffect(() => {
+    if (!token || activeTab !== 'orders') return;
+    const interval = setInterval(() => {
+      loadDashboard(token).catch(() => {});
+    }, 8000);
+    return () => clearInterval(interval);
+  }, [token, activeTab, loadDashboard]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -194,6 +232,41 @@ export function AdminDashboard({
     }
     setToken(null);
     fetchAuthStatus();
+  };
+
+  const handleGoogleSignIn = async () => {
+    setErrorMsg(null);
+    try {
+      await signInWithGoogleAdmin();
+      flash('Signed in to Firebase Auth with Google.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    }
+  };
+
+  const handleSyncToFirestore = async () => {
+    if (!settings) return;
+    setSyncingFirestore(true);
+    setErrorMsg(null);
+    try {
+      await syncAdminStateToFirestore({
+        products,
+        addOns,
+        settings,
+        orders,
+        paymentRecords,
+        customers,
+      });
+      flash('Synced catalog, live queue, orders, customers, and payment records to Cloud Firestore.');
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Could not sync to Firestore. Ensure you are signed in with the owner Google account.'
+      );
+    } finally {
+      setSyncingFirestore(false);
+    }
   };
 
   // Product actions
@@ -338,20 +411,46 @@ export function AdminDashboard({
     }
   };
 
-  // Order status update
-  const handleUpdateOrder = async (
-    orderId: string,
-    patch: { orderStatus?: OrderStatus; paymentStatus?: PaymentStatus; paymentNote?: string }
-  ) => {
-    const res = await fetch(`/api/admin/orders/${orderId}`, {
-      method: 'PATCH',
+  // Live Queue & Order Actions
+  const handleOrderAction = async (orderId: string, action: string) => {
+    setErrorMsg(null);
+    const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}/action`, {
+      method: 'POST',
       headers: authHeaders(),
-      body: JSON.stringify(patch),
+      body: JSON.stringify({ action }),
     });
-    if (res.ok && token) {
-      await loadDashboard(token);
-      flash('Order updated.');
+    const data = await res.json();
+    if (!res.ok) {
+      setErrorMsg(data.error || 'Could not update order.');
+      return;
     }
+    if (token) await loadDashboard(token);
+    if (firebaseUser && settings && data.order) {
+      syncSingleOrderToFirestore(data.order, activeQueueCount, settings).catch(() => {});
+    }
+    flash(`Order #${orderId} updated (${data.order?.orderStatus}).`);
+  };
+
+  const handleSendWhatsApp = async (
+    orderId: string,
+    template: WhatsAppTemplateKey
+  ): Promise<{ log: NotificationLogEntry; fallbackUrl: string } | null> => {
+    setErrorMsg(null);
+    const res = await fetch('/api/admin/notifications/whatsapp', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ orderId, template }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setErrorMsg(data.error || 'Could not dispatch WhatsApp notification.');
+      return null;
+    }
+    if (token) await loadDashboard(token);
+    return {
+      log: data.log as NotificationLogEntry,
+      fallbackUrl: data.fallbackUrl as string,
+    };
   };
 
   // Settings save
@@ -370,8 +469,9 @@ export function AdminDashboard({
       return;
     }
     setSettings(data.settings);
+    if (data.integrationStatus) setIntegrationStatus(data.integrationStatus);
     onCatalogMutated();
-    flash('Shop settings saved.');
+    flash('Shop, UPI, queue, and notification settings saved.');
   };
 
   // Auth Gate Screen
@@ -406,7 +506,7 @@ export function AdminDashboard({
               ? 'Checking server authentication status...'
               : authStatus?.needsSetup
                 ? 'First-run setup: claim your shop owner password now. It is salted and hashed on the server. Configuring ADMIN_PASSWORD in server secrets will always take precedence.'
-                : 'Sign in with your server-verified owner password to manage the 40-item menu, add-on prices, WhatsApp number, and UPI orders.'}
+                : 'Sign in with your server-verified owner password to manage live UPI orders, the real-time kitchen queue, 40 menu items, add-ons, and WhatsApp settings.'}
           </p>
 
           {!authLoading && (
@@ -496,14 +596,37 @@ export function AdminDashboard({
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-[#FAF4EC]/20 text-xs font-medium hover:bg-[#FAF4EC]/10 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>Sign Out</span>
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            {firebaseUser ? (
+              <button
+                type="button"
+                disabled={syncingFirestore}
+                onClick={handleSyncToFirestore}
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#D49B54]/20 border border-[#D49B54]/40 text-[#F3C88B] text-xs font-medium hover:bg-[#D49B54]/30 cursor-pointer"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                <span>{syncingFirestore ? 'Syncing...' : 'Sync Firestore'}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-[#FAF4EC]/20 text-xs font-medium hover:bg-[#FAF4EC]/10 cursor-pointer"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                <span>Connect Firebase Google</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-[#FAF4EC]/20 text-xs font-medium hover:bg-[#FAF4EC]/10 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -530,6 +653,15 @@ export function AdminDashboard({
         {/* Summary Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="p-4 rounded-2xl bg-white border border-[#1E120D]/10">
+            <span className="text-xs text-[#6B4E3D]">Live Orders / Queue</span>
+            <p className="font-mono tabular-nums text-2xl font-bold mt-1">
+              {orders.length}{' '}
+              <span className="text-xs font-normal text-[#7C4F2B]">
+                ({activeQueueCount} in queue)
+              </span>
+            </p>
+          </div>
+          <div className="p-4 rounded-2xl bg-white border border-[#1E120D]/10">
             <span className="text-xs text-[#6B4E3D]">Menu Items</span>
             <p className="font-mono tabular-nums text-2xl font-bold mt-1">{products.length}</p>
           </div>
@@ -541,10 +673,6 @@ export function AdminDashboard({
             <span className="text-xs text-[#6B4E3D]">Configured Add-ons</span>
             <p className="font-mono tabular-nums text-2xl font-bold mt-1">{addOns.length}</p>
           </div>
-          <div className="p-4 rounded-2xl bg-white border border-[#1E120D]/10">
-            <span className="text-xs text-[#6B4E3D]">Stored Orders</span>
-            <p className="font-mono tabular-nums text-2xl font-bold mt-1">{orders.length}</p>
-          </div>
         </div>
 
         {/* Admin Section Tabs */}
@@ -555,9 +683,9 @@ export function AdminDashboard({
         >
           {(
             [
+              ['orders', `Live Orders & Queue (${orders.length})`],
               ['products', `Products (${products.length})`],
               ['addons', `Add-Ons (${addOns.length})`],
-              ['orders', `Orders (${orders.length})`],
               ['settings', 'Shop Settings'],
             ] as [AdminTab, string][]
           ).map(([tabKey, label]) => (
@@ -578,7 +706,21 @@ export function AdminDashboard({
           ))}
         </div>
 
-        {/* TAB 1: PRODUCTS */}
+        {/* TAB 1: LIVE ORDERS & QUEUE */}
+        {activeTab === 'orders' && (
+          <AdminLiveQueuePanel
+            orders={orders}
+            activeQueueCount={activeQueueCount}
+            integrationStatus={integrationStatus}
+            onRefresh={() => {
+              if (token) loadDashboard(token).catch(() => {});
+            }}
+            onOrderAction={handleOrderAction}
+            onSendWhatsApp={handleSendWhatsApp}
+          />
+        )}
+
+        {/* TAB 2: PRODUCTS (All 40 items preserved) */}
         {activeTab === 'products' && (
           <div className="space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-4">
@@ -631,7 +773,6 @@ export function AdminDashboard({
               </div>
             </div>
 
-            {/* Product Editor Panel */}
             {editingProduct && (
               <form
                 onSubmit={handleSaveProduct}
@@ -796,7 +937,6 @@ export function AdminDashboard({
               </form>
             )}
 
-            {/* Products Table */}
             <div className="overflow-x-auto rounded-2xl bg-white border border-[#1E120D]/10">
               <table className="w-full text-left text-sm">
                 <thead className="bg-[#EFE5D8]/70 text-xs text-[#5D4335] border-b border-[#1E120D]/10">
@@ -873,7 +1013,7 @@ export function AdminDashboard({
           </div>
         )}
 
-        {/* TAB 2: ADD-ONS */}
+        {/* TAB 3: ADD-ONS */}
         {activeTab === 'addons' && (
           <div className="space-y-6">
             <form
@@ -957,132 +1097,16 @@ export function AdminDashboard({
           </div>
         )}
 
-        {/* TAB 3: ORDERS */}
-        {activeTab === 'orders' && (
-          <div className="space-y-4">
-            {orders.length === 0 ? (
-              <div className="p-12 rounded-2xl bg-white border border-[#1E120D]/10 text-center">
-                <p className="font-display text-xl font-semibold">No orders recorded yet.</p>
-                <p className="text-sm text-[#6B4E3D] mt-1">
-                  When customers generate a WhatsApp order on the storefront, it appears here with status Awaiting Payment for manual UPI verification.
-                </p>
-              </div>
-            ) : (
-              orders.map((order) => (
-                <div
-                  key={order.id}
-                  className="p-5 rounded-2xl bg-white border border-[#1E120D]/10 space-y-4"
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#1E120D]/10 pb-3">
-                    <div>
-                      <p className="font-mono text-xs text-[#7C4F2B]">{order.id}</p>
-                      <h3 className="font-display text-lg font-semibold">
-                        {order.customerName} ·{' '}
-                        <span className="font-mono text-sm font-normal">
-                          {order.customerMobile}
-                        </span>
-                      </h3>
-                      <p className="text-xs text-[#6B4E3D] mt-0.5">
-                        {new Date(order.createdAt).toLocaleString('en-IN')}
-                      </p>
-                    </div>
-                    <div className="text-right">
-                      <span className="font-mono tabular-nums text-xl font-bold">
-                        {formatINR(order.grandTotal)}
-                      </span>
-                      <p className="text-xs text-[#5D4335] mt-0.5">
-                        Payment: <strong>{order.paymentStatus}</strong>
-                      </p>
-                    </div>
-                  </div>
-
-                  <ul className="space-y-1.5 text-sm">
-                    {order.items.map((item, idx) => (
-                      <li key={idx} className="flex justify-between gap-2">
-                        <span>
-                          {item.quantity}x {item.productName} ({item.category})
-                          {item.selectedAddOns.length > 0 && (
-                            <span className="text-xs text-[#6B4E3D]">
-                              {' '}
-                              — Add-ons: {item.selectedAddOns.map((a) => a.name).join(', ')}
-                            </span>
-                          )}
-                        </span>
-                        <span className="font-mono tabular-nums shrink-0">
-                          {formatINR(item.itemTotal)}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-
-                  {order.specialInstructions && (
-                    <p className="text-xs text-[#5D4335]">
-                      Instructions: {order.specialInstructions}
-                    </p>
-                  )}
-
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#1E120D]/10">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <label htmlFor={`status-${order.id}`} className="text-xs font-semibold">
-                        Order Status:
-                      </label>
-                      <select
-                        id={`status-${order.id}`}
-                        value={order.orderStatus}
-                        onChange={(e) =>
-                          handleUpdateOrder(order.id, {
-                            orderStatus: e.target.value as OrderStatus,
-                          })
-                        }
-                        className="px-3 py-1.5 rounded-lg border border-[#1E120D]/15 text-xs bg-white"
-                      >
-                        {ORDER_STATUSES.map((s) => (
-                          <option key={s} value={s}>
-                            {s}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleUpdateOrder(order.id, {
-                          paymentStatus:
-                            order.paymentStatus === 'Payment Verified'
-                              ? 'Awaiting Payment'
-                              : 'Payment Verified',
-                          orderStatus:
-                            order.paymentStatus === 'Payment Verified'
-                              ? 'Awaiting Payment'
-                              : 'Payment Verified',
-                        })
-                      }
-                      className={`px-4 py-2 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
-                        order.paymentStatus === 'Payment Verified'
-                          ? 'bg-emerald-900 text-white hover:bg-emerald-800'
-                          : 'bg-[#1E120D] text-[#FAF4EC] hover:bg-[#3A2218]'
-                      }`}
-                    >
-                      {order.paymentStatus === 'Payment Verified'
-                        ? 'UPI Payment Verified (Click to Revert)'
-                        : 'Mark UPI Payment Verified'}
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        )}
-
-        {/* TAB 4: SHOP SETTINGS */}
+        {/* TAB 4: EXTENDED SHOP, UPI, QUEUE & NOTIFICATION SETTINGS */}
         {activeTab === 'settings' && settings && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             <form
               onSubmit={handleSaveSettings}
-              className="lg:col-span-7 p-6 rounded-2xl bg-white border border-[#1E120D]/10 space-y-4"
+              className="lg:col-span-7 p-6 rounded-2xl bg-white border border-[#1E120D]/10 space-y-5"
             >
-              <h2 className="font-display text-xl font-semibold">Shop &amp; WhatsApp Settings</h2>
+              <h2 className="font-display text-xl font-semibold">
+                Shop, UPI Payment, Queue &amp; WhatsApp Settings
+              </h2>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -1101,7 +1125,7 @@ export function AdminDashboard({
                 </div>
                 <div>
                   <label htmlFor="set-wa" className="block text-xs font-semibold mb-1">
-                    WhatsApp Number (with 91 country code)
+                    WhatsApp Business Number (with 91)
                   </label>
                   <input
                     id="set-wa"
@@ -1114,6 +1138,140 @@ export function AdminDashboard({
                     className="w-full px-3 py-2 rounded-xl border border-[#1E120D]/15 text-sm font-mono"
                   />
                 </div>
+              </div>
+
+              {/* UPI Payment Configuration */}
+              <div className="p-4 rounded-2xl bg-[#FAF4EC] border border-[#1E120D]/10 space-y-3">
+                <h3 className="font-display text-base font-semibold">Dynamic UPI Configuration</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="set-upi-provider" className="block text-xs font-semibold mb-1">
+                      UPI Payment Mode / Provider
+                    </label>
+                    <select
+                      id="set-upi-provider"
+                      value={settings.upiProvider}
+                      onChange={(e) =>
+                        setSettings((s) =>
+                          s ? { ...s, upiProvider: e.target.value as UpiProvider } : s
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-[#1E120D]/15 text-sm bg-white"
+                    >
+                      {UPI_PROVIDERS.map((p) => (
+                        <option key={p.value} value={p.value}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="set-upi-id" className="block text-xs font-semibold mb-1">
+                      Shop UPI ID / VPA (Enables Dynamic QR)
+                    </label>
+                    <input
+                      id="set-upi-id"
+                      type="text"
+                      value={settings.upiId}
+                      onChange={(e) =>
+                        setSettings((s) => (s ? { ...s, upiId: e.target.value } : s))
+                      }
+                      placeholder="e.g. flavorofwaffle@okaxis"
+                      className="w-full px-3 py-2 rounded-xl border border-[#1E120D]/15 text-sm font-mono bg-white"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="set-upi-merchant" className="block text-xs font-semibold mb-1">
+                    UPI Merchant Display Name
+                  </label>
+                  <input
+                    id="set-upi-merchant"
+                    type="text"
+                    value={settings.upiMerchantName}
+                    onChange={(e) =>
+                      setSettings((s) => (s ? { ...s, upiMerchantName: e.target.value } : s))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-[#1E120D]/15 text-sm bg-white"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="set-upi-note" className="block text-xs font-semibold mb-1">
+                    UPI Payment Guidance Note
+                  </label>
+                  <textarea
+                    id="set-upi-note"
+                    rows={2}
+                    value={settings.upiNote}
+                    onChange={(e) =>
+                      setSettings((s) => (s ? { ...s, upiNote: e.target.value } : s))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-[#1E120D]/15 text-sm bg-white"
+                  />
+                </div>
+              </div>
+
+              {/* Queue & Notification Settings */}
+              <div className="p-4 rounded-2xl bg-[#FAF4EC] border border-[#1E120D]/10 space-y-3">
+                <h3 className="font-display text-base font-semibold">
+                  Live Queue &amp; WhatsApp Notification Rules
+                </h3>
+
+                <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.autoQueueOnAccept}
+                    onChange={(e) =>
+                      setSettings((s) => (s ? { ...s, autoQueueOnAccept: e.target.checked } : s))
+                    }
+                  />
+                  <span>Automatically place order into Waiting in Queue upon acceptance</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.showEstimatedWait}
+                    onChange={(e) =>
+                      setSettings((s) => (s ? { ...s, showEstimatedWait: e.target.checked } : s))
+                    }
+                  />
+                  <span>
+                    Show estimated wait time on customer tracking page (requires positive prep minutes below)
+                  </span>
+                </label>
+
+                <div className="max-w-xs">
+                  <label htmlFor="set-prep-mins" className="block text-xs font-semibold mb-1">
+                    Average Prep Time per Order (minutes)
+                  </label>
+                  <input
+                    id="set-prep-mins"
+                    type="number"
+                    min={0}
+                    max={120}
+                    value={settings.avgPrepMinutesPerOrder}
+                    onChange={(e) =>
+                      setSettings((s) =>
+                        s ? { ...s, avgPrepMinutesPerOrder: Number(e.target.value) } : s
+                      )
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-[#1E120D]/15 text-sm font-mono bg-white"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.autoSendWhatsapp}
+                    onChange={(e) =>
+                      setSettings((s) => (s ? { ...s, autoSendWhatsapp: e.target.checked } : s))
+                    }
+                  />
+                  <span>
+                    Auto-dispatch WhatsApp Cloud API messages on status transitions (for opted-in customers when server API credentials are configured)
+                  </span>
+                </label>
               </div>
 
               <div>
@@ -1197,65 +1355,129 @@ export function AdminDashboard({
                 </div>
               </div>
 
-              <div>
-                <label htmlFor="set-upi" className="block text-xs font-semibold mb-1">
-                  Manual UPI Payment Note
-                </label>
-                <textarea
-                  id="set-upi"
-                  rows={2}
-                  value={settings.upiNote}
-                  onChange={(e) =>
-                    setSettings((s) => (s ? { ...s, upiNote: e.target.value } : s))
-                  }
-                  className="w-full px-3 py-2 rounded-xl border border-[#1E120D]/15 text-sm"
-                />
-              </div>
-
               <button
                 type="submit"
                 className="inline-flex items-center gap-2 px-6 py-3 rounded-full bg-[#1E120D] text-[#FAF4EC] text-sm font-semibold hover:bg-[#3A2218] cursor-pointer"
               >
                 <Save className="w-4 h-4" />
-                <span>Save Settings</span>
+                <span>Save All Settings</span>
               </button>
             </form>
 
-            {/* Optional Supabase Configuration Status */}
-            <div className="lg:col-span-5 p-6 rounded-2xl bg-white border border-[#1E120D]/10 space-y-4">
-              <div className="flex items-center gap-2 text-[#7C4F2B]">
-                <Database className="w-5 h-5" />
-                <h2 className="font-display text-xl font-semibold text-[#1E120D]">
-                  Database &amp; Supabase Readiness
-                </h2>
-              </div>
-              <p className="text-xs text-[#5D4335] leading-relaxed">
-                Active storage: <strong>Server Persistent Store (data/store.json)</strong>. All 40 products, add-ons, orders, and shop settings persist on the server immediately without needing external credentials.
-              </p>
-              <div className="p-3.5 rounded-xl bg-[#FAF4EC] border border-[#1E120D]/10 text-xs space-y-1">
-                <p>
-                  Supabase Env Credentials:{' '}
-                  <strong>
-                    {authStatus?.supabaseConfigured ? 'Detected' : 'Not Supplied Yet'}
-                  </strong>
+            {/* Right Column: Firebase Cloud Firestore + Server-Side Integration Status */}
+            <div className="lg:col-span-5 space-y-5">
+              {/* Firebase Cloud Firestore Card */}
+              <div className="p-6 rounded-2xl bg-white border border-[#1E120D]/10 space-y-4">
+                <div className="flex items-center gap-2 text-[#7C4F2B]">
+                  <Cloud className="w-5 h-5" />
+                  <h2 className="font-display text-xl font-semibold text-[#1E120D]">
+                    Firebase &amp; Cloud Firestore
+                  </h2>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-[#FAF4EC] border border-[#1E120D]/10 text-xs space-y-1.5 font-mono">
+                  <p>
+                    Project: <strong>{FIREBASE_PROJECT_ID}</strong>
+                  </p>
+                  <p className="break-all">
+                    Database: <strong>{FIRESTORE_DATABASE_ID}</strong>
+                  </p>
+                  <p>
+                    Firebase Auth:{' '}
+                    <strong>
+                      {firebaseUser ? `${firebaseUser.email}` : 'Not Signed In'}
+                    </strong>
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {!firebaseUser ? (
+                    <button
+                      type="button"
+                      onClick={handleGoogleSignIn}
+                      className="px-4 py-2 rounded-full bg-[#1E120D] text-[#FAF4EC] text-xs font-semibold hover:bg-[#3A2218] cursor-pointer"
+                    >
+                      Sign In with Google Owner Account
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={syncingFirestore}
+                        onClick={handleSyncToFirestore}
+                        className="px-4 py-2 rounded-full bg-[#1E120D] text-[#FAF4EC] text-xs font-semibold hover:bg-[#3A2218] disabled:opacity-50 cursor-pointer"
+                      >
+                        {syncingFirestore ? 'Syncing to Firestore...' : 'Sync All Collections Now'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => signOutFirebaseAdmin()}
+                        className="px-4 py-2 rounded-full border border-[#1E120D]/20 text-xs font-medium hover:bg-[#EFE5D8] cursor-pointer"
+                      >
+                        Disconnect Google
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-[#6B4E3D] leading-relaxed">
+                  Collections secured by deployed <code>firestore.rules</code>: products, categories, addons, orders, queue, customers, shop_settings, payment_records, and admins.
                 </p>
-                <p className="text-[#6B4E3D]">
-                  Required variables in server secrets: <code>SUPABASE_URL</code>,{' '}
-                  <code>SUPABASE_ANON_KEY</code>, <code>SUPABASE_SERVICE_ROLE_KEY</code>.
-                </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowSchemaSql((prev) => !prev)}
-                className="text-xs font-semibold text-[#7C4F2B] hover:underline cursor-pointer"
-              >
-                {showSchemaSql ? 'Hide Supabase SQL Schema' : 'View Ready-to-Run Supabase SQL Schema'}
-              </button>
-              {showSchemaSql && (
-                <pre className="p-3 rounded-xl bg-[#140B08] text-[#FAF4EC] text-[11px] font-mono overflow-x-auto max-h-64">
-                  {SUPABASE_SCHEMA_SQL}
-                </pre>
-              )}
+
+              {/* Server Secrets & Webhook Readiness (Read-only booleans, never exposes secrets) */}
+              <div className="p-6 rounded-2xl bg-white border border-[#1E120D]/10 space-y-3">
+                <div className="flex items-center gap-2 text-[#7C4F2B]">
+                  <Database className="w-5 h-5" />
+                  <h2 className="font-display text-xl font-semibold text-[#1E120D]">
+                    Server Integration Readiness
+                  </h2>
+                </div>
+
+                <ul className="space-y-2 text-xs">
+                  <li className="flex items-center justify-between p-2.5 rounded-xl bg-[#FAF4EC]">
+                    <span>Dynamic UPI VPA</span>
+                    <strong>
+                      {integrationStatus?.upiConfigured ? 'Configured' : 'Manual Fallback'}
+                    </strong>
+                  </li>
+                  <li className="flex items-center justify-between p-2.5 rounded-xl bg-[#FAF4EC]">
+                    <span>Payment Webhook (HMAC)</span>
+                    <strong>
+                      {integrationStatus?.paymentWebhookConfigured
+                        ? 'Configured'
+                        : 'Not Configured'}
+                    </strong>
+                  </li>
+                  <li className="flex items-center justify-between p-2.5 rounded-xl bg-[#FAF4EC]">
+                    <span>WhatsApp Business Cloud API</span>
+                    <strong>
+                      {integrationStatus?.whatsappApiConfigured
+                        ? 'Configured'
+                        : 'Manual Link Fallback'}
+                    </strong>
+                  </li>
+                </ul>
+
+                <p className="text-[11px] text-[#6B4E3D] leading-relaxed">
+                  Server-only env variables (never stored in browser): <code>PAYMENT_WEBHOOK_SECRET</code>,{' '}
+                  <code>WHATSAPP_ACCESS_TOKEN</code>, <code>WHATSAPP_PHONE_NUMBER_ID</code>. Webhook endpoint:{' '}
+                  <code>POST /api/payments/webhook</code>.
+                </p>
+
+                <button
+                  type="button"
+                  onClick={() => setShowSchemaSql((prev) => !prev)}
+                  className="text-xs font-semibold text-[#7C4F2B] hover:underline cursor-pointer"
+                >
+                  {showSchemaSql ? 'Hide Optional Supabase SQL' : 'View Optional Supabase SQL'}
+                </button>
+                {showSchemaSql && (
+                  <pre className="p-3 rounded-xl bg-[#140B08] text-[#FAF4EC] text-[11px] font-mono overflow-x-auto max-h-56">
+                    {SUPABASE_SCHEMA_SQL}
+                  </pre>
+                )}
+              </div>
             </div>
           </div>
         )}

@@ -43,17 +43,40 @@ export interface CustomerCheckoutInfo {
   name: string;
   mobile: string;
   instructions: string;
+  whatsappConsent?: boolean;
 }
 
 export type OrderStatus =
-  | 'Awaiting Payment'
+  | 'Payment Pending'
   | 'Payment Verified'
+  | 'Order Accepted'
+  | 'Waiting in Queue'
   | 'Preparing'
-  | 'Ready'
+  | 'Ready for Pickup'
   | 'Completed'
   | 'Cancelled';
 
-export type PaymentStatus = 'Awaiting Payment' | 'Payment Verified';
+export type PaymentStatus = 'Payment Pending' | 'Payment Verified';
+
+export type UpiProvider = 'manual' | 'razorpay' | 'cashfree' | 'phonepe';
+
+export type WhatsAppTemplateKey =
+  | 'ORDER_ACCEPTED'
+  | 'QUEUE_UPDATE'
+  | 'ORDER_PREPARING'
+  | 'ORDER_READY';
+
+export interface NotificationLogEntry {
+  id: string;
+  template: WhatsAppTemplateKey;
+  recipientMobile: string;
+  messagePreview: string;
+  channel: 'cloud_api' | 'manual_fallback';
+  status: 'sent' | 'failed' | 'unconfigured';
+  providerMessageId?: string;
+  errorDetail?: string;
+  createdAt: string;
+}
 
 export interface OrderItemSnapshot {
   productId: string;
@@ -67,7 +90,10 @@ export interface OrderItemSnapshot {
 
 export interface Order {
   id: string;
+  trackingToken: string;
+  idempotencyKey?: string;
   createdAt: string;
+  updatedAt: string;
   customerName: string;
   customerMobile: string;
   specialInstructions: string;
@@ -77,7 +103,56 @@ export interface Order {
   hasUnpricedAddOns: boolean;
   paymentStatus: PaymentStatus;
   orderStatus: OrderStatus;
+  paymentRef: string;
   paymentNote?: string;
+  utrReference?: string;
+  queueNumber: number | null;
+  queuePosition: number | null;
+  ordersAhead: number | null;
+  whatsappConsent: boolean;
+  notificationLogs: NotificationLogEntry[];
+}
+
+export interface PaymentRecord {
+  id: string;
+  orderId: string;
+  paymentRef: string;
+  amount: number;
+  provider: UpiProvider;
+  status: 'Payment Pending' | 'Payment Verified' | 'Failed';
+  utrReference?: string;
+  verifiedBy?: string;
+  verifiedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomerRecord {
+  id: string;
+  name: string;
+  mobile: string;
+  orderCount: number;
+  whatsappConsent: boolean;
+  lastOrderAt: string;
+}
+
+export interface QueueProjection {
+  orderId: string;
+  queueNumber: number | null;
+  queuePosition: number | null;
+  ordersAhead: number | null;
+  activeQueueCount: number;
+  orderStatus: OrderStatus;
+  paymentStatus: PaymentStatus;
+  estimatedWaitMinutes: number | null;
+  grandTotal: number;
+  itemCount: number;
+  itemSummary: string;
+  paymentRef: string;
+  utrReference?: string;
+  items?: OrderItemSnapshot[];
+  hasUnpricedAddOns?: boolean;
+  updatedAt: string;
 }
 
 export interface ShopSettings {
@@ -91,6 +166,20 @@ export interface ShopSettings {
   contactEmail: string;
   openingHours: string;
   upiNote: string;
+  upiId: string; // empty until shop owner enters real UPI VPA
+  upiMerchantName: string;
+  upiProvider: UpiProvider;
+  avgPrepMinutesPerOrder: number; // 0 means disabled / not configured
+  showEstimatedWait: boolean;
+  autoQueueOnAccept: boolean;
+  autoSendWhatsapp: boolean;
+}
+
+export interface ServerIntegrationStatus {
+  firebaseConfigured: boolean;
+  whatsappApiConfigured: boolean;
+  paymentWebhookConfigured: boolean;
+  upiConfigured: boolean;
 }
 
 export interface FeaturedFlavourTheme {
@@ -112,4 +201,5 @@ export interface PublicBootstrapPayload {
   products: Product[];
   addOns: AddOn[];
   settings: ShopSettings;
+  integrationStatus?: ServerIntegrationStatus;
 }

@@ -1,15 +1,12 @@
-import { useEffect, useState } from 'react';
-import {
-  Check,
-  Copy,
-  ExternalLink,
-  Minus,
-  Plus,
-  ShoppingBag,
-  Trash2,
-  X,
-} from 'lucide-react';
-import type { CartItem, CustomerCheckoutInfo, Order, ShopSettings } from '../types/shop';
+import { useEffect, useRef, useState } from 'react';
+import { Minus, Plus, ShoppingBag, Trash2, X } from 'lucide-react';
+import type {
+  CartItem,
+  CustomerCheckoutInfo,
+  Order,
+  ServerIntegrationStatus,
+  ShopSettings,
+} from '../types/shop';
 import {
   buildWhatsAppUrl,
   calculateCartTotals,
@@ -18,31 +15,44 @@ import {
   formatWhatsAppOrderMessage,
   validateCheckout,
 } from '../utils/pricing';
+import { UpiPaymentStep } from './UpiPaymentStep';
 import { WaffleImage } from './WaffleImage';
 
 interface CartDrawerProps {
   open: boolean;
   items: CartItem[];
   settings: ShopSettings;
+  integrationStatus?: ServerIntegrationStatus;
   onClose: () => void;
   onUpdateQty: (cartItemId: string, delta: number) => void;
   onRemoveItem: (cartItemId: string) => void;
   onClearCart: () => void;
+  onTrackOrder: (orderId: string, trackingToken: string) => void;
+}
+
+function createIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `ord-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export function CartDrawer({
   open,
   items,
   settings,
+  integrationStatus,
   onClose,
   onUpdateQty,
   onRemoveItem,
   onClearCart,
+  onTrackOrder,
 }: CartDrawerProps) {
   const [customer, setCustomer] = useState<CustomerCheckoutInfo>({
     name: '',
     mobile: '',
     instructions: '',
+    whatsappConsent: true,
   });
   const [fieldErrors, setFieldErrors] = useState<{
     name?: string;
@@ -53,12 +63,22 @@ export function CartDrawer({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submittedOrder, setSubmittedOrder] = useState<{
     order: Order;
+    upiUri: string | null;
+    trackingUrl: string;
     message: string;
     whatsappUrl: string;
   } | null>(null);
-  const [copied, setCopied] = useState(false);
 
+  // Stable per-checkout idempotency key to prevent duplicate orders on retries/double-clicks
+  const idempotencyKeyRef = useRef<string>(createIdempotencyKey());
   const totals = calculateCartTotals(items);
+
+  // Rotate idempotency key when cart items change after a fresh edit
+  useEffect(() => {
+    if (!submittedOrder) {
+      idempotencyKeyRef.current = createIdempotencyKey();
+    }
+  }, [items, submittedOrder]);
 
   useEffect(() => {
     if (!open) return;
@@ -73,6 +93,7 @@ export function CartDrawer({
 
   const handleCheckoutSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setSubmitError(null);
 
     const validation = validateCheckout(customer, items);
@@ -85,9 +106,11 @@ export function CartDrawer({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          idempotencyKey: idempotencyKeyRef.current,
           customerName: customer.name.trim(),
           customerMobile: customer.mobile.trim(),
           specialInstructions: customer.instructions.trim(),
+          whatsappConsent: Boolean(customer.whatsappConsent ?? true),
           items: items.map((item) => ({
             productId: item.productId,
             quantity: item.quantity,
@@ -98,24 +121,33 @@ export function CartDrawer({
 
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || 'Could not prepare your order.');
+        throw new Error(data.error || 'Could not create your order.');
       }
 
       const createdOrder: Order = data.order;
-      const message = formatWhatsAppOrderMessage({
+      const trackingUrl: string =
+        data.trackingUrl ||
+        `${window.location.origin}/track/${encodeURIComponent(createdOrder.id)}?token=${encodeURIComponent(
+          createdOrder.trackingToken
+        )}`;
+      const baseMessage = formatWhatsAppOrderMessage({
         orderId: createdOrder.id,
         customer,
         items,
         shopName: settings.shopName,
       });
+      const message = `${baseMessage}\n\nLive Order Tracking:\n${trackingUrl}`;
       const whatsappUrl = buildWhatsAppUrl(settings.whatsappNumber, message);
 
       setSubmittedOrder({
         order: createdOrder,
+        upiUri: data.upiUri ?? null,
+        trackingUrl,
         message,
         whatsappUrl,
       });
       onClearCart();
+      idempotencyKeyRef.current = createIdempotencyKey();
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Something went wrong.');
     } finally {
@@ -123,21 +155,11 @@ export function CartDrawer({
     }
   };
 
-  const handleCopyMessage = async () => {
-    if (!submittedOrder) return;
-    try {
-      await navigator.clipboard.writeText(submittedOrder.message);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setCopied(false);
-    }
-  };
-
   const resetForNewOrder = () => {
     setSubmittedOrder(null);
     setFieldErrors({});
     setSubmitError(null);
+    idempotencyKeyRef.current = createIdempotencyKey();
   };
 
   return (
@@ -156,11 +178,12 @@ export function CartDrawer({
         <div className="px-6 py-5 border-b border-[#1E120D]/12 flex items-center justify-between gap-4">
           <div>
             <h2 id="cart-drawer-title" className="font-display text-2xl font-semibold">
-              {submittedOrder ? 'WhatsApp Order Ready' : 'Your Waffle Bag'}
+              {submittedOrder ? 'UPI Payment & Live Tracking' : 'Your Waffle Bag'}
             </h2>
             {!submittedOrder && (
               <p className="text-xs text-[#6B4E3D] mt-0.5 font-mono tabular-nums">
-                {totals.itemCount} {totals.itemCount === 1 ? 'item' : 'items'} · {formatINR(totals.grandTotal)}
+                {totals.itemCount} {totals.itemCount === 1 ? 'item' : 'items'} ·{' '}
+                {formatINR(totals.grandTotal)}
               </p>
             )}
           </div>
@@ -177,80 +200,20 @@ export function CartDrawer({
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-6 py-5">
           {submittedOrder ? (
-            <div className="space-y-5" data-testid="whatsapp-order-ready">
-              <div className="p-4 rounded-2xl bg-[#EFE5D8] border border-[#1E120D]/10 space-y-2">
-                <div className="flex items-center justify-between text-xs font-mono tabular-nums text-[#5D4335]">
-                  <span>Ref: {submittedOrder.order.id}</span>
-                  <span>Payment Status: Awaiting Payment</span>
-                </div>
-                <p className="text-sm font-semibold text-[#1E120D]">
-                  Important: Press Send inside WhatsApp to transmit your order.
-                </p>
-                <p className="text-xs text-[#5D4335] leading-relaxed">
-                  Your order summary has been prepared below. Sending the message on WhatsApp notifies our kitchen in Kavesar, Thane West.
-                </p>
-              </div>
-
-              {!settings.whatsappNumber && (
-                <div className="p-4 rounded-xl bg-amber-100/80 border border-amber-900/20 text-xs text-amber-950 leading-relaxed">
-                  Shop WhatsApp number has not been configured yet by the owner in the Admin Dashboard. Clicking below opens WhatsApp with your pre-filled order so you can choose the shop contact, or copy the message below.
-                </div>
-              )}
-
-              <div className="flex flex-col sm:flex-row gap-3">
-                <a
-                  href={submittedOrder.whatsappUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex-1 inline-flex items-center justify-center gap-2 px-5 py-3.5 min-h-[48px] rounded-full bg-[#1E6B47] text-white text-sm font-semibold hover:bg-[#175438] transition-colors"
-                >
-                  <span>Open WhatsApp to Send</span>
-                  <ExternalLink className="w-4 h-4" aria-hidden="true" />
-                </a>
-
-                <button
-                  type="button"
-                  onClick={handleCopyMessage}
-                  className="inline-flex items-center justify-center gap-2 px-4 py-3.5 min-h-[48px] rounded-full border border-[#1E120D]/20 text-[#1E120D] text-sm font-medium hover:bg-[#EFE5D8] transition-colors cursor-pointer"
-                >
-                  {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                  <span>{copied ? 'Copied' : 'Copy Text'}</span>
-                </button>
-              </div>
-
-              {/* Manual UPI 6-step transparency */}
-              <div className="p-4 rounded-2xl bg-white border border-[#1E120D]/10 space-y-2">
-                <h3 className="font-display text-base font-semibold text-[#1E120D]">
-                  Manual UPI Payment Process
-                </h3>
-                <ol className="text-xs text-[#4B3429] space-y-1.5 list-decimal list-inside leading-relaxed">
-                  <li>Send your pre-filled order message on WhatsApp.</li>
-                  <li>Our shop owner reviews your order and availability.</li>
-                  <li>We share our official shop UPI QR code in WhatsApp.</li>
-                  <li>Complete the UPI payment from your preferred app.</li>
-                  <li>Our owner manually verifies payment receipt.</li>
-                  <li>We confirm your order and bake your waffles fresh.</li>
-                </ol>
-              </div>
-
-              {/* Formatted Message Preview */}
-              <div>
-                <p className="text-xs font-medium text-[#6B4E3D] mb-2">
-                  Formatted WhatsApp Message Preview
-                </p>
-                <pre className="p-4 rounded-2xl bg-[#1E120D] text-[#FAF4EC] text-xs font-mono whitespace-pre-wrap leading-relaxed overflow-x-auto">
-                  {submittedOrder.message}
-                </pre>
-              </div>
-
-              <button
-                type="button"
-                onClick={resetForNewOrder}
-                className="w-full py-3 rounded-full border border-[#1E120D]/20 text-sm font-medium text-[#1E120D] hover:bg-[#EFE5D8] transition-colors cursor-pointer"
-              >
-                Start Another Order
-              </button>
-            </div>
+            <UpiPaymentStep
+              order={submittedOrder.order}
+              upiUri={submittedOrder.upiUri}
+              whatsappUrl={submittedOrder.whatsappUrl}
+              whatsappMessage={submittedOrder.message}
+              trackingUrl={submittedOrder.trackingUrl}
+              settings={settings}
+              paymentWebhookConfigured={integrationStatus?.paymentWebhookConfigured}
+              onTrackOrder={(orderId, trackingToken) => {
+                onClose();
+                onTrackOrder(orderId, trackingToken);
+              }}
+              onStartNewOrder={resetForNewOrder}
+            />
           ) : items.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center py-16">
               <ShoppingBag className="w-10 h-10 text-[#9B7A65] mb-3" aria-hidden="true" />
@@ -368,7 +331,7 @@ export function CartDrawer({
                 </div>
                 {totals.hasUnpricedAddOns && (
                   <p className="text-[11px] text-[#7C4F2B]">
-                    Includes add-on(s) whose prices will be confirmed by the shop owner on WhatsApp.
+                    Includes add-on(s) whose prices will be confirmed by the shop owner.
                   </p>
                 )}
               </div>
@@ -456,6 +419,21 @@ export function CartDrawer({
                   />
                 </div>
 
+                {/* WhatsApp Notification Consent */}
+                <label className="flex items-start gap-2.5 text-xs text-[#4B3429] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(customer.whatsappConsent)}
+                    onChange={(e) =>
+                      setCustomer((prev) => ({ ...prev, whatsappConsent: e.target.checked }))
+                    }
+                    className="mt-0.5 rounded"
+                  />
+                  <span className="leading-relaxed">
+                    I agree to receive WhatsApp order &amp; live queue updates (order accepted, preparing, ready for pickup).
+                  </span>
+                </label>
+
                 {submitError && (
                   <p
                     role="alert"
@@ -471,12 +449,12 @@ export function CartDrawer({
                   className="w-full py-3.5 px-6 min-h-[48px] rounded-full bg-[#1E120D] text-[#FAF4EC] text-sm font-semibold hover:bg-[#3A2218] disabled:opacity-50 transition-colors cursor-pointer"
                 >
                   {submitting
-                    ? 'Preparing WhatsApp Order...'
-                    : `Generate WhatsApp Order · ${formatINR(totals.grandTotal)}`}
+                    ? 'Creating Order & UPI QR...'
+                    : `Proceed to UPI Payment · ${formatINR(totals.grandTotal)}`}
                 </button>
 
                 <p className="text-[11px] text-[#6B4E3D] text-center leading-relaxed">
-                  No online card or payment gateway required. Payment Status starts as Awaiting Payment until verified manually via UPI on WhatsApp.
+                  Next step: exact-amount Dynamic UPI QR, live queue tracking link, and WhatsApp order summary. Payment starts as Payment Pending until verified.
                 </p>
               </form>
             </div>

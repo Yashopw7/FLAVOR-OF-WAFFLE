@@ -1,0 +1,218 @@
+{
+  "entities": {
+    "Product": {
+      "title": "Product",
+      "description": "A menu item offered by Flavor of Waffle across Popsicle, Waffle, or Stick Waffle.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "category": { "type": "string", "enum": ["Popsicle", "Waffle", "Stick Waffle"] },
+        "price": { "type": "number" },
+        "description": { "type": "string", "maxLength": 320 },
+        "image": { "type": "string", "maxLength": 400 },
+        "available": { "type": "boolean" },
+        "priceConfirmedByOwner": { "type": "boolean" },
+        "isVisualStudioRender": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "category", "price", "description", "image", "available", "priceConfirmedByOwner"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Menu category metadata for Flavor of Waffle.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "enum": ["Popsicle", "Waffle", "Stick Waffle"] },
+        "displayOrder": { "type": "number" },
+        "tagline": { "type": "string", "maxLength": 200 }
+      },
+      "required": ["id", "name", "displayOrder"]
+    },
+    "AddOn": {
+      "title": "AddOn",
+      "description": "Configurable customization add-on with owner-defined optional INR price.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "price": { "type": "number" },
+        "available": { "type": "boolean" },
+        "appliesToCategories": { "type": "array" }
+      },
+      "required": ["id", "name", "available", "appliesToCategories"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer order record containing PII and financial totals. Restricted to admin and order owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "trackingToken": { "type": "string", "minLength": 16, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotencyKey": { "type": "string", "minLength": 8, "maxLength": 100 },
+        "customerName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "customerMobile": { "type": "string", "minLength": 10, "maxLength": 20 },
+        "specialInstructions": { "type": "string", "maxLength": 500 },
+        "subtotal": { "type": "number" },
+        "grandTotal": { "type": "number" },
+        "paymentStatus": { "type": "string", "enum": ["Payment Pending", "Payment Verified"] },
+        "orderStatus": {
+          "type": "string",
+          "enum": [
+            "Payment Pending",
+            "Payment Verified",
+            "Order Accepted",
+            "Waiting in Queue",
+            "Preparing",
+            "Ready for Pickup",
+            "Completed",
+            "Cancelled"
+          ]
+        },
+        "queueNumber": { "type": "number" },
+        "whatsappConsent": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "trackingToken",
+        "customerName",
+        "customerMobile",
+        "subtotal",
+        "grandTotal",
+        "paymentStatus",
+        "orderStatus",
+        "createdAt"
+      ]
+    },
+    "QueueEntry": {
+      "title": "QueueEntry",
+      "description": "Non-PII live queue projection keyed by unguessable trackingToken for customer realtime tracking.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "queueNumber": { "type": "number" },
+        "queuePosition": { "type": "number" },
+        "ordersAhead": { "type": "number" },
+        "orderStatus": {
+          "type": "string",
+          "enum": [
+            "Payment Pending",
+            "Payment Verified",
+            "Order Accepted",
+            "Waiting in Queue",
+            "Preparing",
+            "Ready for Pickup",
+            "Completed",
+            "Cancelled"
+          ]
+        },
+        "paymentStatus": { "type": "string", "enum": ["Payment Pending", "Payment Verified"] },
+        "estimatedWaitMinutes": { "type": "number" },
+        "grandTotal": { "type": "number" },
+        "itemCount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "orderStatus", "paymentStatus", "grandTotal", "itemCount", "updatedAt"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Private customer profile containing PII. Strictly admin-only.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "mobile": { "type": "string", "minLength": 10, "maxLength": 20 },
+        "orderCount": { "type": "number" },
+        "whatsappConsent": { "type": "boolean" },
+        "lastOrderAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "mobile", "orderCount"]
+    },
+    "ShopSettings": {
+      "title": "ShopSettings",
+      "description": "Public storefront and non-secret operational settings for Flavor of Waffle.",
+      "type": "object",
+      "properties": {
+        "shopName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "tagline": { "type": "string", "maxLength": 140 },
+        "address": { "type": "string", "maxLength": 240 },
+        "whatsappNumber": { "type": "string", "maxLength": 20 },
+        "upiId": { "type": "string", "maxLength": 100 },
+        "upiMerchantName": { "type": "string", "maxLength": 100 },
+        "upiProvider": { "type": "string", "enum": ["manual", "razorpay", "cashfree", "phonepe"] },
+        "avgPrepMinutesPerOrder": { "type": "number" },
+        "showEstimatedWait": { "type": "boolean" },
+        "autoQueueOnAccept": { "type": "boolean" }
+      },
+      "required": ["shopName", "address", "upiProvider"]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "Authoritative UPI payment verification record. Admin-only access.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "paymentRef": { "type": "string", "minLength": 6, "maxLength": 80 },
+        "amount": { "type": "number" },
+        "provider": { "type": "string", "enum": ["manual", "razorpay", "cashfree", "phonepe"] },
+        "status": { "type": "string", "enum": ["Payment Pending", "Payment Verified", "Failed"] },
+        "utrReference": { "type": "string", "maxLength": 80 },
+        "verifiedBy": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderId", "paymentRef", "amount", "provider", "status"]
+    },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Authorized shop owner/admin registry.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["owner", "staff"] }
+      },
+      "required": ["email", "role"]
+    }
+  },
+  "firestore": {
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Publicly readable menu catalog; admin-only writes."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Publicly readable menu categories; admin-only writes."
+    },
+    "/addons/{addonId}": {
+      "schema": { "$ref": "#/entities/AddOn" },
+      "description": "Publicly readable customization add-ons; admin-only writes."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Private customer order documents containing PII; strictly admin-only read/write."
+    },
+    "/queue/{trackingId}": {
+      "schema": { "$ref": "#/entities/QueueEntry" },
+      "description": "Non-PII live queue status projection keyed by unguessable trackingToken; single-doc get allowed, list/write admin-only."
+    },
+    "/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Customer PII registry; strictly admin-only."
+    },
+    "/shop_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/ShopSettings" },
+      "description": "Non-secret storefront and UPI display settings; public doc readable, admin-only writes."
+    },
+    "/payment_records/{paymentId}": {
+      "schema": { "$ref": "#/entities/PaymentRecord" },
+      "description": "UPI payment audit and verification records; strictly admin-only."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Authorized admin accounts registry."
+    }
+  }
+}

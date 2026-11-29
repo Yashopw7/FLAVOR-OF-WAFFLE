@@ -2,7 +2,18 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { INITIAL_ADDONS, INITIAL_PRODUCTS, INITIAL_SHOP_SETTINGS } from '../src/data/initialMenu';
-import type { AddOn, Order, Product, ShopSettings } from '../src/types/shop';
+import type {
+  AddOn,
+  CustomerRecord,
+  Order,
+  OrderStatus,
+  PaymentRecord,
+  PaymentStatus,
+  Product,
+  ServerIntegrationStatus,
+  ShopSettings,
+} from '../src/types/shop';
+import { isValidUpiId, recalculateQueuePositions } from '../src/utils/queue';
 
 export interface StoredAdminAuth {
   salt: string;
@@ -14,12 +25,16 @@ export interface PersistedStore {
   products: Product[];
   addOns: AddOn[];
   orders: Order[];
+  paymentRecords: PaymentRecord[];
+  customers: CustomerRecord[];
+  nextQueueNumber: number;
   settings: ShopSettings;
   adminAuth: StoredAdminAuth | null;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STORE_PATH = path.resolve(DATA_DIR, 'store.json');
+const FIREBASE_CONFIG_PATH = path.resolve(process.cwd(), 'firebase-applet-config.json');
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const sessions = new Map<string, { expiresAt: number }>();
@@ -31,8 +46,55 @@ function createSeedStore(): PersistedStore {
     products: structuredClone(INITIAL_PRODUCTS),
     addOns: structuredClone(INITIAL_ADDONS),
     orders: [],
+    paymentRecords: [],
+    customers: [],
+    nextQueueNumber: 1,
     settings: structuredClone(INITIAL_SHOP_SETTINGS),
     adminAuth: null,
+  };
+}
+
+function normalizeLegacyOrder(raw: Partial<Order>): Order {
+  const rawOrderStatus = String(raw.orderStatus || 'Payment Pending');
+  const mappedOrderStatus: OrderStatus =
+    rawOrderStatus === 'Awaiting Payment'
+      ? 'Payment Pending'
+      : rawOrderStatus === 'Ready'
+        ? 'Ready for Pickup'
+        : (rawOrderStatus as OrderStatus);
+
+  const rawPaymentStatus = String(raw.paymentStatus || 'Payment Pending');
+  const mappedPaymentStatus: PaymentStatus =
+    rawPaymentStatus === 'Payment Verified' ? 'Payment Verified' : 'Payment Pending';
+
+  const now = new Date().toISOString();
+  return {
+    id: raw.id || `FOW-${Date.now().toString().slice(-6)}`,
+    trackingToken:
+      typeof raw.trackingToken === 'string' && raw.trackingToken.length >= 16
+        ? raw.trackingToken
+        : crypto.randomBytes(16).toString('hex'),
+    idempotencyKey: raw.idempotencyKey,
+    createdAt: raw.createdAt || now,
+    updatedAt: raw.updatedAt || raw.createdAt || now,
+    customerName: raw.customerName || 'Customer',
+    customerMobile: raw.customerMobile || '',
+    specialInstructions: raw.specialInstructions || '',
+    items: Array.isArray(raw.items) ? raw.items : [],
+    subtotal: Number(raw.subtotal) || 0,
+    grandTotal: Number(raw.grandTotal) || 0,
+    hasUnpricedAddOns: Boolean(raw.hasUnpricedAddOns),
+    paymentStatus: mappedPaymentStatus,
+    orderStatus: mappedOrderStatus,
+    paymentRef:
+      raw.paymentRef || `PAY-${(raw.id || 'ORD').replace(/[^A-Z0-9]/gi, '').slice(-8)}`,
+    paymentNote: raw.paymentNote,
+    utrReference: raw.utrReference,
+    queueNumber: typeof raw.queueNumber === 'number' ? raw.queueNumber : null,
+    queuePosition: typeof raw.queuePosition === 'number' ? raw.queuePosition : null,
+    ordersAhead: typeof raw.ordersAhead === 'number' ? raw.ordersAhead : null,
+    whatsappConsent: Boolean(raw.whatsappConsent),
+    notificationLogs: Array.isArray(raw.notificationLogs) ? raw.notificationLogs : [],
   };
 }
 
@@ -43,10 +105,22 @@ export function loadStore(): PersistedStore {
       const raw = fs.readFileSync(STORE_PATH, 'utf-8');
       const parsed = JSON.parse(raw) as Partial<PersistedStore>;
       if (Array.isArray(parsed.products) && parsed.products.length > 0 && parsed.settings) {
+        const normalizedOrders = Array.isArray(parsed.orders)
+          ? parsed.orders.map((o) => normalizeLegacyOrder(o))
+          : [];
+        const { updatedOrders } = recalculateQueuePositions(normalizedOrders);
+        const maxQueueNum = updatedOrders.reduce(
+          (max, o) => (typeof o.queueNumber === 'number' && o.queueNumber > max ? o.queueNumber : max),
+          0
+        );
+
         memoryStore = {
           products: parsed.products,
           addOns: Array.isArray(parsed.addOns) ? parsed.addOns : structuredClone(INITIAL_ADDONS),
-          orders: Array.isArray(parsed.orders) ? parsed.orders : [],
+          orders: updatedOrders,
+          paymentRecords: Array.isArray(parsed.paymentRecords) ? parsed.paymentRecords : [],
+          customers: Array.isArray(parsed.customers) ? parsed.customers : [],
+          nextQueueNumber: Math.max(Number(parsed.nextQueueNumber) || 1, maxQueueNum + 1),
           settings: { ...INITIAL_SHOP_SETTINGS, ...parsed.settings },
           adminAuth: parsed.adminAuth ?? null,
         };
@@ -62,6 +136,8 @@ export function loadStore(): PersistedStore {
 }
 
 export function saveStore(store: PersistedStore): void {
+  const { updatedOrders } = recalculateQueuePositions(store.orders);
+  store.orders = updatedOrders;
   memoryStore = store;
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -83,11 +159,36 @@ export function isSupabaseConfigured(): boolean {
   );
 }
 
+export function isFirebaseConfigured(): boolean {
+  return fs.existsSync(FIREBASE_CONFIG_PATH);
+}
+
+export function isWhatsAppCloudApiConfigured(): boolean {
+  return Boolean(
+    process.env.WHATSAPP_ACCESS_TOKEN?.trim() &&
+      process.env.WHATSAPP_PHONE_NUMBER_ID?.trim()
+  );
+}
+
+export function isPaymentWebhookConfigured(): boolean {
+  return Boolean(process.env.PAYMENT_WEBHOOK_SECRET?.trim());
+}
+
+export function getServerIntegrationStatus(settings: ShopSettings): ServerIntegrationStatus {
+  return {
+    firebaseConfigured: isFirebaseConfigured(),
+    whatsappApiConfigured: isWhatsAppCloudApiConfigured(),
+    paymentWebhookConfigured: isPaymentWebhookConfigured(),
+    upiConfigured: isValidUpiId(settings.upiId),
+  };
+}
+
 export function getAdminAuthStatus(): {
   configuredViaEnv: boolean;
   claimedInStore: boolean;
   needsSetup: boolean;
   supabaseConfigured: boolean;
+  firebaseConfigured: boolean;
 } {
   const store = loadStore();
   const configuredViaEnv = getEnvAdminPassword().length > 0;
@@ -97,6 +198,7 @@ export function getAdminAuthStatus(): {
     claimedInStore,
     needsSetup: !configuredViaEnv && !claimedInStore,
     supabaseConfigured: isSupabaseConfigured(),
+    firebaseConfigured: isFirebaseConfigured(),
   };
 }
 

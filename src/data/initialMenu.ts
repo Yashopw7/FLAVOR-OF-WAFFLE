@@ -27,7 +27,14 @@ export const INITIAL_SHOP_SETTINGS: ShopSettings = {
   contactEmail: 'To be confirmed by shop owner',
   openingHours: 'Daily hours to be confirmed by shop owner',
   upiNote:
-    'Orders are confirmed over WhatsApp. Our team reviews your bag and shares our shop UPI QR code directly in chat for manual verification.',
+    'Scan the UPI QR or open your UPI app with the exact order total. Payment stays pending until verified by our payment webhook or shop owner.',
+  upiId: '', // Shop owner must enter real Shop UPI VPA (e.g. flavorofwaffle@upi) in Admin Settings
+  upiMerchantName: 'Flavor of Waffle',
+  upiProvider: 'manual',
+  avgPrepMinutesPerOrder: 0, // Set to a reliable positive minute value in Admin Settings to enable wait estimates
+  showEstimatedWait: false,
+  autoQueueOnAccept: true,
+  autoSendWhatsapp: false,
 };
 
 export const INITIAL_ADDONS: AddOn[] = [
