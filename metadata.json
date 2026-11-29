@@ -1,0 +1,6 @@
+{
+  "name": "Flavor of Waffle",
+  "description": "Artisanal Belgian waffles, stick waffles, and chocolate waffle popsicles in Kavesar, Thane West. Every Bite, A Little Happiness.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
